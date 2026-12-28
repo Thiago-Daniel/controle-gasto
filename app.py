@@ -1,13 +1,17 @@
-﻿from calendar import monthrange
-from datetime import datetime
-import os
-import customtkinter as ctk
-from tkinter import ttk, messagebox
-import database as db
+﻿from calendar import monthrange  # Calcula dias no mês e dia da semana inicial do calendário
+from datetime import datetime  # Parsing, validação e formatação de datas/faturas
+import math  # Verificação de números finitos (evita NaN/inf)
+import os  # Montagem de caminhos de arquivo para exportação .xlsx
+import re  # Validação de formato MM/AAAA via regex
+import customtkinter as ctk  # Interface gráfica moderna em modo escuro
+from tkinter import ttk, messagebox  # Tabela (Treeview) e caixas de diálogo nativas
+import database as db  # Módulo de conexão e migração do SQLite (gastos.db)
 
+# Configuração visual global da janela
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
+# Abas disponíveis para registrar lançamentos
 ABAS_LANCAMENTO = [
     "Bradesco",
     "PicPay",
@@ -15,8 +19,8 @@ ABAS_LANCAMENTO = [
     "Salários / Rendas",
     "Gastos Fixos",
 ]
-ABAS_CARTAO = {"Bradesco", "PicPay"}
-TODAS_ABAS = ["Visão Geral"] + ABAS_LANCAMENTO
+ABAS_CARTAO = {"Bradesco", "PicPay"}  # Abas que usam parcelamento e fechamento de fatura
+TODAS_ABAS = ["Visão Geral"] + ABAS_LANCAMENTO  # Inclui a aba consolidada no início
 
 MESES = [
     ("01", "Jan"), ("02", "Fev"), ("03", "Mar"), ("04", "Abr"),
@@ -24,6 +28,26 @@ MESES = [
     ("09", "Set"), ("10", "Out"), ("11", "Nov"), ("12", "Dez"),
 ]
 OPCOES_PARCELAS = [f"{i}x" for i in range(1, 13)]
+REGEX_MM_AAAA = re.compile(r"^(0[1-9]|1[0-2])/\d{4}$")  # Aceita apenas MM/AAAA válido
+
+
+def _parse_valor_positivo(texto):
+    """Converte string monetária em float positivo e finito, arredondado a 2 casas."""
+    limpo = texto.strip().replace(",", ".")
+    if not limpo:
+        raise ValueError("Valor vazio.")
+    valor = float(limpo)
+    if not math.isfinite(valor) or valor <= 0:
+        raise ValueError("Valor deve ser maior que zero.")
+    return round(valor, 2)
+
+
+def _chave_data_iso(data_str):
+    """Converte DD/MM/AAAA para AAAA-MM-DD para permitir ordenação cronológica."""
+    try:
+        return datetime.strptime(data_str.strip(), "%d/%m/%Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return "0000-00-00"
 
 
 class ModalCalendario(ctk.CTkToplevel):
@@ -34,10 +58,13 @@ class ModalCalendario(ctk.CTkToplevel):
         self.title("Escolher data")
         self.geometry("300x310")
         self.resizable(False, False)
-        self.grab_set()
+        self.transient(parent)  # Mantém a janela modal associada à principal
+        self.grab_set()  # Bloqueia cliques na janela de fundo enquanto aberto
+        self.protocol("WM_DELETE_WINDOW", self._fechar)  # Libera grab ao fechar no "X"
 
         self.on_escolher = on_escolher
 
+        # Usa a data atual do campo como base; se inválida, cai para hoje
         try:
             base = datetime.strptime(data_inicial_str.strip(), "%d/%m/%Y")
         except ValueError:
@@ -47,6 +74,7 @@ class ModalCalendario(ctk.CTkToplevel):
         self.mes = base.month
         self.dia_atual = base.day
 
+        # Cabeçalho com navegação de mês
         topo = ctk.CTkFrame(self, fg_color="#181b22", corner_radius=8)
         topo.pack(fill="x", padx=10, pady=(10, 6))
 
@@ -59,6 +87,7 @@ class ModalCalendario(ctk.CTkToplevel):
             topo, text="▶", width=34, height=28, fg_color="#2b303b", hover_color="#384152", command=self._mes_seguinte
         ).pack(side="right", padx=6, pady=6)
 
+        # Títulos dos dias da semana
         dias_sem = ctk.CTkFrame(self, fg_color="transparent")
         dias_sem.pack(fill="x", padx=10)
         dias_sem.grid_columnconfigure(tuple(range(7)), weight=1)
@@ -67,12 +96,21 @@ class ModalCalendario(ctk.CTkToplevel):
                 row=0, column=i, pady=(0, 4)
             )
 
+        # Grade de botões dos dias do mês
         self.grade = ctk.CTkFrame(self, fg_color="transparent")
         self.grade.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         for i in range(7):
             self.grade.grid_columnconfigure(i, weight=1)
 
         self._renderizar()
+
+    def _fechar(self):
+        # Solta o bloqueio modal antes de destruir a janela para evitar perda de foco
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
 
     def _mes_anterior(self):
         self.mes -= 1
@@ -87,6 +125,7 @@ class ModalCalendario(ctk.CTkToplevel):
         self._renderizar()
 
     def _renderizar(self):
+        # Remove botões da renderização anterior
         for w in self.grade.winfo_children():
             w.destroy()
 
@@ -117,7 +156,7 @@ class ModalCalendario(ctk.CTkToplevel):
     def _selecionar(self, dia):
         data_fmt = f"{dia:02d}/{self.mes:02d}/{self.ano}"
         self.on_escolher(data_fmt)
-        self.destroy()
+        self._fechar()
 
 
 class ModalFechamentos(ctk.CTkToplevel):
@@ -128,10 +167,13 @@ class ModalFechamentos(ctk.CTkToplevel):
         self.title("Fechamento dos cartões")
         self.geometry("360x260")
         self.resizable(False, False)
+        self.transient(parent)
         self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._fechar)
 
         pad = {"padx": 16, "pady": (8, 2)}
 
+        # Cartão alvo (Bradesco ou PicPay)
         ctk.CTkLabel(self, text="Cartão", text_color="#9aa4b2").pack(anchor="w", **pad)
         self.combo_cartao = ctk.CTkOptionMenu(
             self, values=sorted(ABAS_CARTAO), fg_color="#2b303b", button_color="#384152", command=lambda _: self._carregar_atual()
@@ -139,12 +181,15 @@ class ModalFechamentos(ctk.CTkToplevel):
         self.combo_cartao.set("Bradesco")
         self.combo_cartao.pack(fill="x", padx=16)
 
+        # Mês/ano da compra para consultar/salvar o fechamento correspondente
         ctk.CTkLabel(self, text="Mês / Ano da compra (MM/AAAA)", text_color="#9aa4b2").pack(anchor="w", **pad)
         self.entry_ano_mes = ctk.CTkEntry(self, placeholder_text="Ex.: 09/2026")
         self.entry_ano_mes.insert(0, ano_mes_padrao)
         self.entry_ano_mes.bind("<KeyRelease>", lambda _e: self._carregar_atual())
+        self.entry_ano_mes.bind("<FocusOut>", lambda _e: self._carregar_atual())
         self.entry_ano_mes.pack(fill="x", padx=16)
 
+        # Dia do mês em que a fatura fechou
         ctk.CTkLabel(self, text="Dia em que fechou", text_color="#9aa4b2").pack(anchor="w", **pad)
         self.entry_dia = ctk.CTkEntry(self, placeholder_text="Ex.: 24")
         self.entry_dia.pack(fill="x", padx=16)
@@ -153,16 +198,24 @@ class ModalFechamentos(ctk.CTkToplevel):
         botoes.pack(fill="x", padx=16, pady=18)
 
         ctk.CTkButton(botoes, text="Salvar", command=self._salvar).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(botoes, text="Fechar", fg_color="#2b303b", hover_color="#384152", command=self.destroy).pack(
+        ctk.CTkButton(botoes, text="Fechar", fg_color="#2b303b", hover_color="#384152", command=self._fechar).pack(
             side="left"
         )
 
         self._carregar_atual()
 
+    def _fechar(self):
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
     def _carregar_atual(self):
+        # Só consulta o banco quando o texto bate exatamente com MM/AAAA
         cartao = self.combo_cartao.get()
         ano_mes = self.entry_ano_mes.get().strip()
-        if len(ano_mes) != 7:
+        if not REGEX_MM_AAAA.match(ano_mes):
             return
         with db.conectar() as conn:
             row = conn.execute(
@@ -174,11 +227,10 @@ class ModalFechamentos(ctk.CTkToplevel):
             self.entry_dia.insert(0, str(row[0]))
 
     def _salvar(self):
+        # Valida formato e faixa do dia, depois faz upsert na tabela fechamentos_cartao
         cartao = self.combo_cartao.get()
         ano_mes = self.entry_ano_mes.get().strip()
-        try:
-            datetime.strptime(f"01/{ano_mes}", "%d/%m/%Y")
-        except ValueError:
+        if not REGEX_MM_AAAA.match(ano_mes):
             messagebox.showerror("Erro", "Use o formato MM/AAAA (ex.: 09/2026).", parent=self)
             return
 
@@ -202,7 +254,7 @@ class ModalFechamentos(ctk.CTkToplevel):
             conn.commit()
 
         messagebox.showinfo("Salvo", f"{cartao} em {ano_mes}: fecha dia {dia}.", parent=self)
-        self.destroy()
+        self._fechar()
 
 
 class ModalEditarLancamento(ctk.CTkToplevel):
@@ -213,7 +265,9 @@ class ModalEditarLancamento(ctk.CTkToplevel):
         self.title("Editar lançamento")
         self.geometry("420x470")
         self.resizable(False, False)
+        self.transient(parent)
         self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._fechar)
 
         self.registro_id, aba, data, desc, cat, tipo, valor, parcela, fatura_ref = registro
         self.on_salvar = on_salvar
@@ -274,23 +328,31 @@ class ModalEditarLancamento(ctk.CTkToplevel):
         botoes.pack(fill="x", padx=16, pady=18)
 
         ctk.CTkButton(botoes, text="Salvar", command=self._salvar).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(botoes, text="Cancelar", fg_color="#2b303b", hover_color="#384152", command=self.destroy).pack(
+        ctk.CTkButton(botoes, text="Cancelar", fg_color="#2b303b", hover_color="#384152", command=self._fechar).pack(
             side="left"
         )
 
+    def _fechar(self):
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
     def _salvar(self):
+        # Valida campos e limpa fatura_ref caso o usuário mude o lançamento para fora dos cartões
         aba = self.combo_aba.get()
         desc = self.entry_desc.get().strip()
         cat = self.entry_cat.get().strip() or "Geral"
         tipo = self.combo_tipo.get()
         parcela = self.combo_parcela.get()
         data = self.entry_data.get().strip()
-        fatura_ref = self.entry_fatura.get().strip()
+        fatura_ref = "" if aba not in ABAS_CARTAO else self.entry_fatura.get().strip()
 
         try:
-            valor = float(self.entry_valor.get().strip().replace(",", "."))
+            valor = _parse_valor_positivo(self.entry_valor.get())
         except ValueError:
-            messagebox.showerror("Erro", "Valor inválido.", parent=self)
+            messagebox.showerror("Erro", "Informe um valor numérico maior que zero.", parent=self)
             return
 
         if not desc or not data:
@@ -303,12 +365,9 @@ class ModalEditarLancamento(ctk.CTkToplevel):
             messagebox.showerror("Erro", "Data inválida. Use DD/MM/AAAA.", parent=self)
             return
 
-        if fatura_ref:
-            try:
-                datetime.strptime(f"01/{fatura_ref}", "%d/%m/%Y")
-            except ValueError:
-                messagebox.showerror("Erro", "Fatura inválida. Use MM/AAAA (ex.: 11/2026).", parent=self)
-                return
+        if fatura_ref and not REGEX_MM_AAAA.match(fatura_ref):
+            messagebox.showerror("Erro", "Fatura inválida. Use MM/AAAA (ex.: 11/2026).", parent=self)
+            return
 
         with db.conectar() as conn:
             conn.execute(
@@ -322,7 +381,7 @@ class ModalEditarLancamento(ctk.CTkToplevel):
             conn.commit()
 
         self.on_salvar()
-        self.destroy()
+        self._fechar()
 
 
 class AppGastos(ctk.CTk):
@@ -334,8 +393,9 @@ class AppGastos(ctk.CTk):
         self.geometry("1260x720")
         self.minsize(1060, 580)
 
-        db.criar_tabela()
+        db.criar_tabela()  # Cria/migra tabelas no SQLite ao iniciar
 
+        # Dicionários indexados por nome de aba para gerenciar tabelas, resumos, filtros e dados
         self.tabelas = {}
         self.labels_resumo = {}
         self.filtros_aba = {}
@@ -350,6 +410,7 @@ class AppGastos(ctk.CTk):
         self.atualizar_tudo()
 
     def _configurar_estilo_tabela(self):
+        # Estiliza o ttk.Treeview para harmonizar com o tema escuro do CustomTkinter
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure(
@@ -383,6 +444,7 @@ class AppGastos(ctk.CTk):
             "button_hover_color": "#3f485a",
         }
 
+        # Barra superior: cadastro rápido de lançamentos
         topo = ctk.CTkFrame(self, fg_color="#181b22", corner_radius=8)
         topo.pack(fill="x", padx=16, pady=(10, 5))
 
@@ -425,6 +487,7 @@ class AppGastos(ctk.CTk):
         ).pack(side="left", padx=2)
         ctk.CTkButton(acao_dir, text="+ Adicionar", width=98, command=self.adicionar).pack(side="left", padx=(6, 0))
 
+        # Barra de período global e botão de fechamentos de cartão
         barra_filtro = ctk.CTkFrame(self, fg_color="transparent")
         barra_filtro.pack(fill="x", padx=16, pady=(0, 4))
 
@@ -474,6 +537,7 @@ class AppGastos(ctk.CTk):
             command=self._abrir_fechamentos,
         ).pack(side="right")
 
+        # Abas de visualização
         self.tabview = ctk.CTkTabview(
             self, fg_color="#14171d", segmented_button_fg_color="#1e222b", segmented_button_selected_color="#2b303b"
         )
@@ -483,6 +547,7 @@ class AppGastos(ctk.CTk):
             tab = self.tabview.add(nome_aba)
             self._construir_aba(tab, nome_aba)
 
+        # Rodapé de ações do registro selecionado e exportação
         rodape = ctk.CTkFrame(self, fg_color="transparent")
         rodape.pack(fill="x", padx=16, pady=(0, 10))
 
@@ -510,6 +575,7 @@ class AppGastos(ctk.CTk):
         self.entry_data.insert(0, data_fmt)
 
     def _alternar_parcelas(self):
+        # Ativa parcelas e 1ª fatura apenas para cartões cadastrados em ABAS_CARTAO
         if self.combo_aba.get() in ABAS_CARTAO:
             self.combo_parcelas.configure(state="normal")
             self.entry_fatura.configure(state="normal")
@@ -526,6 +592,7 @@ class AppGastos(ctk.CTk):
             "button_hover_color": "#3f485a",
         }
 
+        # Cards de resumo (Entradas, Saídas e Saldo)
         cards = ctk.CTkFrame(parent, fg_color="transparent")
         cards.pack(fill="x", padx=4, pady=(4, 6))
         cards.grid_columnconfigure((0, 1, 2), weight=1, uniform="resumo")
@@ -543,6 +610,7 @@ class AppGastos(ctk.CTk):
         lbl_sal = criar_card(2, "Saldo", "#e6e9ef")
         self.labels_resumo[nome_aba] = (lbl_ent, lbl_sai, lbl_sal)
 
+        # Barra de filtros locais da aba
         filtro_aba = ctk.CTkFrame(parent, fg_color="#181b22", corner_radius=8)
         filtro_aba.pack(fill="x", padx=4, pady=(0, 6))
 
@@ -592,6 +660,7 @@ class AppGastos(ctk.CTk):
             "busca": entry_busca_f,
         }
 
+        # Tabela principal da aba (coluna id oculta em displaycolumns)
         container_tabela = ctk.CTkFrame(parent, fg_color="#1a1d24", corner_radius=8)
         container_tabela.pack(fill="both", expand=True, padx=4, pady=(0, 4))
 
@@ -651,6 +720,7 @@ class AppGastos(ctk.CTk):
         self._renderizar_aba(nome_aba)
 
     def _linhas_filtradas_aba(self, nome_aba):
+        # Aplica tipo, categoria e busca textual sobre as linhas do período carregado
         rows = self.linhas_por_aba.get(nome_aba, [])
         ctrl = self.filtros_aba[nome_aba]
         tipo_sel = ctrl["tipo"].get()
@@ -669,6 +739,7 @@ class AppGastos(ctk.CTk):
         return filtradas
 
     def _renderizar_aba(self, nome_aba):
+        # Atualiza tabela e cards de resumo da aba
         tabela = self.tabelas[nome_aba]
         tabela.delete(*tabela.get_children())
 
@@ -698,6 +769,7 @@ class AppGastos(ctk.CTk):
         return f"R$ {v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
     def _avancar_mes(self, data_base, deslocamento):
+        # Avança N meses mantendo o dia válido dentro do mês de destino
         total_meses = (data_base.year * 12 + (data_base.month - 1)) + deslocamento
         ano = total_meses // 12
         mes = (total_meses % 12) + 1
@@ -705,6 +777,7 @@ class AppGastos(ctk.CTk):
         return datetime(ano, mes, dia)
 
     def _calcular_fatura_inicial(self, conn, cartao, data_compra, fatura_manual=""):
+        # Respeita 1ª fatura manual; sem ela, consulta fechamentos_cartao (padrão: dia 24)
         fatura_manual = fatura_manual.strip()
         if fatura_manual:
             fatura_dt = datetime.strptime(f"01/{fatura_manual}", "%d/%m/%Y")
@@ -750,6 +823,7 @@ class AppGastos(ctk.CTk):
         self._aplicar_mes_ano(num_mes, self.entry_ano.get().strip() or datetime.now().strftime("%Y"))
 
     def adicionar(self):
+        # Valida campos, divide parcelas com ajuste de centavos na última e salva no SQLite
         aba = self.combo_aba.get()
         desc = self.entry_desc.get().strip()
         cat = self.entry_cat.get().strip() or "Geral"
@@ -757,9 +831,9 @@ class AppGastos(ctk.CTk):
         data_str = self.entry_data.get().strip()
 
         try:
-            valor_total = float(self.entry_valor.get().strip().replace(",", "."))
+            valor_total = _parse_valor_positivo(self.entry_valor.get())
         except ValueError:
-            messagebox.showerror("Erro", "Valor inválido.")
+            messagebox.showerror("Erro", "Informe um valor numérico maior que zero.")
             return
 
         if not desc or not data_str:
@@ -773,12 +847,9 @@ class AppGastos(ctk.CTk):
             return
 
         fatura_str = self.entry_fatura.get().strip() if aba in ABAS_CARTAO else ""
-        if fatura_str:
-            try:
-                datetime.strptime(f"01/{fatura_str}", "%d/%m/%Y")
-            except ValueError:
-                messagebox.showerror("Erro", "1ª fatura inválida. Use MM/AAAA (ex.: 11/2026).")
-                return
+        if fatura_str and not REGEX_MM_AAAA.match(fatura_str):
+            messagebox.showerror("Erro", "1ª fatura inválida. Use MM/AAAA (ex.: 11/2026).")
+            return
 
         qtd_parcelas = int(self.combo_parcelas.get().replace("x", "")) if aba in ABAS_CARTAO else 1
         valor_parcela = round(valor_total / qtd_parcelas, 2)
@@ -788,10 +859,7 @@ class AppGastos(ctk.CTk):
 
         try:
             with db.conectar() as conn:
-                if aba in ABAS_CARTAO:
-                    fatura_base = self._calcular_fatura_inicial(conn, aba, data_base, fatura_str)
-                else:
-                    fatura_base = None
+                fatura_base = self._calcular_fatura_inicial(conn, aba, data_base, fatura_str) if aba in ABAS_CARTAO else None
 
                 for i in range(qtd_parcelas):
                     if fatura_base is not None:
@@ -815,12 +883,14 @@ class AppGastos(ctk.CTk):
             messagebox.showerror("Erro ao salvar", str(e))
             return
 
+        # Limpa formulário após salvar
         self.entry_desc.delete(0, "end")
         self.entry_cat.delete(0, "end")
         self.entry_valor.delete(0, "end")
         self.entry_fatura.delete(0, "end")
         self.combo_parcelas.set("1x")
 
+        # Se a 1ª fatura caiu fora do período filtrado, muda o filtro para o mês da fatura
         if primeira_fatura_dt is not None:
             mes_parc = primeira_fatura_dt.strftime("%m")
             ano_parc = primeira_fatura_dt.strftime("%Y")
@@ -856,12 +926,13 @@ class AppGastos(ctk.CTk):
         self._abrir_edicao_de_tabela(self.tabelas[self.tabview.get()])
 
     def excluir(self):
+        # Exclui o item selecionado na aba ativa após confirmação
         tabela = self.tabelas[self.tabview.get()]
         sel = tabela.selection()
         if not sel:
             return
         vals = tabela.item(sel[0])["values"]
-        if not messagebox.askyesno("Confirmar exclusão", f"Excluir '{vals[4]}' ({vals[8]})?"):
+        if not messagebox.askyesno("Confirmar exclusão", f"Excluir '{vals[4]}' ({vals[7]})?"):
             return
         with db.conectar() as conn:
             conn.execute("DELETE FROM lancamentos WHERE id = ?", (vals[0],))
@@ -869,6 +940,7 @@ class AppGastos(ctk.CTk):
         self.atualizar_tudo()
 
     def exportar_excel(self):
+        # Exporta linhas filtradas da aba ativa para .xlsx evitando sobrescrever arquivo existente
         try:
             from openpyxl import Workbook
         except ImportError:
@@ -890,11 +962,25 @@ class AppGastos(ctk.CTk):
 
         slug_aba = aba_atual.lower().replace(" ", "_").replace("/", "")
         sufixo = f"{self.mes_selecionado}_{self.ano_selecionado}" if self.mes_selecionado else "todos"
-        caminho = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"controle_gastos_{slug_aba}_{sufixo}.xlsx")
+        pasta = os.path.dirname(os.path.abspath(__file__))
+        caminho = os.path.join(pasta, f"controle_gastos_{slug_aba}_{sufixo}.xlsx")
+        if os.path.exists(caminho):
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            caminho = os.path.join(pasta, f"controle_gastos_{slug_aba}_{sufixo}_{stamp}.xlsx")
         wb.save(caminho)
         messagebox.showinfo("Exportado", f"Salvo em:\n{caminho}")
 
+    def _bate_periodo(self, linha, filtro_mes_ano):
+        # Cartões usam fatura_ref quando preenchida; demais abas usam a data da compra
+        if not filtro_mes_ano:
+            return True
+        aba, data_str, fatura_ref = linha[1], linha[2], linha[3]
+        if aba in ABAS_CARTAO and fatura_ref:
+            return fatura_ref == filtro_mes_ano
+        return data_str.endswith(f"/{filtro_mes_ano}")
+
     def atualizar_tudo(self):
+        # Recarrega lançamentos do banco, filtra por período, ordena por data e atualiza todas as abas
         filtro_mes_ano = f"{self.mes_selecionado}/{self.ano_selecionado}" if self.mes_selecionado else None
 
         with db.conectar() as conn:
@@ -904,7 +990,6 @@ class AppGastos(ctk.CTk):
                         """
                         SELECT id, aba, data, COALESCE(fatura_ref, ''), descricao, categoria, tipo, parcela, valor
                           FROM lancamentos
-                         ORDER BY id DESC
                         """
                     ).fetchall()
                 else:
@@ -913,19 +998,16 @@ class AppGastos(ctk.CTk):
                         SELECT id, aba, data, COALESCE(fatura_ref, ''), descricao, categoria, tipo, parcela, valor
                           FROM lancamentos
                          WHERE aba = ?
-                         ORDER BY id DESC
                         """,
                         (nome_aba,),
                     ).fetchall()
 
-                if filtro_mes_ano:
-                    rows = [
-                        r for r in rows
-                        if (r[3] == filtro_mes_ano if r[3] else r[2].endswith(f"/{filtro_mes_ano}"))
-                    ]
+                rows = [r for r in rows if self._bate_periodo(r, filtro_mes_ano)]
+                rows.sort(key=lambda r: (_chave_data_iso(r[2]), r[0]), reverse=True)
 
                 self.linhas_por_aba[nome_aba] = rows
 
+                # Atualiza opções do filtro de categoria preservando seleção atual quando possível
                 cats = sorted({r[5] for r in rows if r[5]})
                 combo_cat = self.filtros_aba[nome_aba]["categoria"]
                 cat_atual = combo_cat.get()
